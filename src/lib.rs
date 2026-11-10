@@ -45,6 +45,6 @@ pub use svg::{
     DEFAULT_CAP_HEIGHT, DEFAULT_PROPOSAL_COLOR, PROPOSAL_CANDIDATES,
 };
 pub use svg::{
-    Balloon, BalloonOptions, BalloonResult, BalloonSize, BalloonState, BalloonTarget, NotPlaced,
-    NotPlacedReason, PlacedBalloon,
+    notice_to_svg, Balloon, BalloonOptions, BalloonResult, BalloonSize, BalloonState,
+    BalloonTarget, NotPlaced, NotPlacedReason, NoticeOptions, NoticeResult, PlacedBalloon,
 };

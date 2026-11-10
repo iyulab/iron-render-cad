@@ -8,6 +8,10 @@
 //! whose counterpart is uncertain gets a cloud and no geometry, and a change
 //! the picture cannot show is reported by name rather than dropped.
 
+use super::balloon::{
+    balloon_markup, balloon_style, grown_by_balloons, place_balloons, Balloon, BalloonSize,
+    NotPlaced, PlacedBalloon,
+};
 use super::crop::{Crop, LeftOut};
 use super::format::clean;
 use super::scene::{doc_view_box, origin_attribute, page, root_stroke, Rect, Scene};
@@ -296,39 +300,14 @@ pub fn overlay_to_svg(
     changes: &ChangeSet,
     options: OverlayOptions,
 ) -> OverlayResult {
-    let b = Scene::new(before, options.svg);
-    let a = Scene::new(after, options.svg);
-    let b_parts = top_level(&b);
-    let a_parts = top_level(&a);
-
-    let mut marks = Marks::default();
-    for (entry, change) in changes.changes.iter().enumerate() {
-        marks.change(
-            entry,
-            change,
-            &Compared {
-                before: &b,
-                after: &a,
-                before_parts: &b_parts,
-                after_parts: &a_parts,
-                before_db: before,
-                after_db: after,
-            },
-            options.svg,
-        );
-    }
-
-    let (window, stroke_width) = frame_window(&options, &marks.clouds, &b);
-    let longer = |r: &Rect| r.width().max(r.height());
-    for mark in &mut marks.marked {
-        let share = longer(&mark.cloud) / longer(&window);
-        mark.share = if share.is_finite() { share } else { 0.0 };
-    }
-    let view_box = if window == b.view_box {
-        b.doc_view_box
-    } else {
-        doc_view_box(&window, b.origin)
-    };
+    let Overlaid {
+        b,
+        a,
+        marks,
+        window,
+        stroke_width,
+        view_box,
+    } = overlay_compare(before, after, changes, &options);
 
     let original = b.layer(view_box, stroke_width, |i| b.in_document(i));
     let layer = marks.layer(&b, &a, &window, view_box, stroke_width);
@@ -342,14 +321,7 @@ pub fn overlay_to_svg(
     let (proposal, proposal_color_conflicts) = choose_proposal(options.proposal_color, &used);
     let [r, g, bl] = proposal;
     let color = format!("#{r:02x}{g:02x}{bl:02x}");
-    let dash = format!(
-        "{} {}",
-        clean(stroke_width * DASH),
-        clean(stroke_width * GAP)
-    );
-    let style = format!(
-        "<style>#changes *{{stroke:{color};fill:none}}#changes text,#changes tspan{{fill:{color};stroke:none}}#changes .removed *,#changes .unknown{{stroke-dasharray:{dash}}}</style>"
-    );
+    let style = change_style(&color, stroke_width);
     let left_out = b
         .crop
         .left_out
@@ -375,6 +347,254 @@ pub fn overlay_to_svg(
         proposal_color_conflicts,
         left_out,
     }
+}
+
+/// How [`notice_to_svg`] draws.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NoticeOptions {
+    /// How the original and the changes are drawn: the same options as for
+    /// [`overlay_to_svg`] (the render, the colour of the change layer, what
+    /// the picture frames).
+    pub overlay: OverlayOptions,
+    /// The colour of the balloon layer, chosen as for [`crate::BalloonOptions`]
+    /// -- and, when chosen, never the colour of the change layer.
+    pub balloon_color: ProposalColor,
+    /// The circle's size.
+    pub size: BalloonSize,
+}
+
+impl Default for NoticeOptions {
+    fn default() -> Self {
+        NoticeOptions {
+            overlay: OverlayOptions::default(),
+            balloon_color: ProposalColor::Auto,
+            size: BalloonSize::Auto,
+        }
+    }
+}
+
+/// What [`notice_to_svg`] drew.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct NoticeResult {
+    /// The SVG document. Not serialized: a report of the picture is the
+    /// other fields.
+    #[serde(skip)]
+    pub svg: String,
+    /// Every change drawn, in change-set order (see [`OverlayResult::marked`]).
+    pub marked: Vec<Mark>,
+    /// Every change not drawn, with the reason.
+    pub not_marked: Vec<NotMarked>,
+    /// Every balloon drawn, in input order (one per reference for a balloon
+    /// on an entity inside a block definition).
+    pub placed: Vec<PlacedBalloon>,
+    /// Every balloon not drawn, in input order, with the reason.
+    pub not_placed: Vec<NotPlaced>,
+    /// The world rectangle the document shows: the original's view box,
+    /// grown to take in every cloud and every balloon.
+    pub view_box: Rect,
+    /// The world point the document's coordinates are written relative to.
+    pub origin: Point2D,
+    /// The stroke width the document is drawn at, in drawing units.
+    pub stroke_width: f64,
+    /// The colour the change layer is drawn in, `#rrggbb`.
+    pub proposal_color: String,
+    /// The original's colours that are hard to tell from
+    /// [`NoticeResult::proposal_color`].
+    pub proposal_color_conflicts: Vec<ColorConflict>,
+    /// The colour the balloon layer is drawn in, `#rrggbb`.
+    pub balloon_color: String,
+    /// The original's colours that are hard to tell from
+    /// [`NoticeResult::balloon_color`].
+    pub balloon_color_conflicts: Vec<ColorConflict>,
+    /// The top-level entities of the first state the original layer does
+    /// not draw (see [`OverlayResult::left_out`]).
+    pub left_out: Vec<LeftOut>,
+}
+
+/// Draws `changes` and `balloons` on top of `before`, in one picture: the
+/// change layer of [`overlay_to_svg`] and the balloon layer of
+/// [`balloons_to_svg`] over the same original.
+///
+/// The document holds three layers: the original (`before`, as
+/// [`crate::to_svg`] renders it), the changes (`#changes`, in the proposal
+/// colour) and the balloons (`#balloons`, in a colour of their own). The
+/// balloons point at entities of `after` -- the state the changes lead to,
+/// whose entity IDs the caller's labels belong to -- and sit where the
+/// change layer draws them, so a balloon on a changed entity stands by the
+/// entity's new place. A circle keeps clear of the texts of both states.
+///
+/// Every change is in [`NoticeResult::marked`] or [`NoticeResult::not_marked`],
+/// every balloon in [`NoticeResult::placed`] or [`NoticeResult::not_placed`]:
+/// nothing is dropped silently, and a balloon with no free spot is drawn
+/// anyway and says so ([`PlacedBalloon::crowded`]). The same states, changes
+/// and balloons give the same bytes.
+pub fn notice_to_svg(
+    before: &CadDatabase,
+    after: &CadDatabase,
+    changes: &ChangeSet,
+    balloons: &[Balloon],
+    options: NoticeOptions,
+) -> NoticeResult {
+    let Overlaid {
+        b,
+        a,
+        marks,
+        window,
+        stroke_width,
+        ..
+    } = overlay_compare(before, after, changes, &options.overlay);
+
+    // The circles keep clear of the texts of the state they are not placed
+    // against too.
+    let before_texts: Vec<Rect> = b
+        .texts
+        .iter()
+        .filter_map(|t| t.estimate.map(Rect::from))
+        .collect();
+    let (placed, not_placed) = place_balloons(
+        after,
+        &a,
+        balloons,
+        options.overlay.svg,
+        options.size,
+        &before_texts,
+    );
+
+    let window = grown_by_balloons(window, &placed, stroke_width);
+    let view_box = if window == b.view_box {
+        b.doc_view_box
+    } else {
+        doc_view_box(&window, b.origin)
+    };
+
+    let original = b.layer(view_box, stroke_width, |i| b.in_document(i));
+    let changes_layer = marks.layer(&b, &a, &window, view_box, stroke_width);
+    let balloons_layer = balloon_markup(balloons, &placed, b.origin);
+
+    let defs = b.defs_block(stroke_width);
+    let mut used = colors_used(&defs);
+    for (c, uses) in colors_used(&original) {
+        *used.entry(c).or_insert(0) += uses;
+    }
+    let (proposal, proposal_color_conflicts) =
+        choose_proposal(options.overlay.proposal_color, &used);
+    // The balloon colour is chosen against the original's colours and the
+    // change layer's own -- two layers in one colour would not tell apart.
+    let mut with_changes = used.clone();
+    *with_changes.entry(proposal).or_insert(0) += 1 << 20;
+    let (balloon, _) = choose_proposal(options.balloon_color, &with_changes);
+    let balloon_color_conflicts = color_conflicts(balloon, used.iter().map(|(&k, &v)| (k, v)));
+    let proposal_hex = format!("#{:02x}{:02x}{:02x}", proposal[0], proposal[1], proposal[2]);
+    let balloon_hex = format!("#{:02x}{:02x}{:02x}", balloon[0], balloon[1], balloon[2]);
+
+    let style = change_style(&proposal_hex, stroke_width);
+    let balloon_style = balloon_style(&balloon_hex, options.overlay.svg.paper.hex(), stroke_width);
+    let left_out = b
+        .crop
+        .left_out
+        .iter()
+        .filter(|l| l.reason.is_set_aside())
+        .cloned()
+        .collect();
+    let [x, y, width, height] = view_box;
+    let root_stroke = root_stroke(options.overlay.svg.paper);
+    let page = page(options.overlay.svg.paper, view_box);
+    let origin = origin_attribute(b.origin);
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{x} {y} {width} {height}\" data-origin=\"{origin}\" stroke=\"{root_stroke}\" stroke-width=\"{stroke_width}\">\n  {style}\n  {balloon_style}\n  {page}{defs}<g id=\"original\">\n  {original}\n</g>\n  <g id=\"changes\">{changes_layer}\n</g>\n  <g id=\"balloons\">{balloons_layer}\n</g>\n</svg>"
+    );
+
+    NoticeResult {
+        svg: super::with_screen_stroke(svg, options.overlay.svg.screen_stroke),
+        marked: marks.marked,
+        not_marked: marks.not_marked,
+        placed,
+        not_placed,
+        view_box: window,
+        origin: b.origin,
+        stroke_width,
+        proposal_color: proposal_hex,
+        proposal_color_conflicts,
+        balloon_color: balloon_hex,
+        balloon_color_conflicts,
+        left_out,
+    }
+}
+
+/// Both states rendered and every change marked, with the window the picture
+/// frames and the stroke it is drawn at -- what [`overlay_to_svg`] and
+/// [`notice_to_svg`] share before they write their layers.
+struct Overlaid {
+    b: Scene,
+    a: Scene,
+    marks: Marks,
+    window: Rect,
+    stroke_width: f64,
+    view_box: [f64; 4],
+}
+
+fn overlay_compare(
+    before: &CadDatabase,
+    after: &CadDatabase,
+    changes: &ChangeSet,
+    options: &OverlayOptions,
+) -> Overlaid {
+    let b = Scene::new(before, options.svg);
+    let a = Scene::new(after, options.svg);
+    let b_parts = top_level(&b);
+    let a_parts = top_level(&a);
+
+    let mut marks = Marks::default();
+    for (entry, change) in changes.changes.iter().enumerate() {
+        marks.change(
+            entry,
+            change,
+            &Compared {
+                before: &b,
+                after: &a,
+                before_parts: &b_parts,
+                after_parts: &a_parts,
+                before_db: before,
+                after_db: after,
+            },
+            options.svg,
+        );
+    }
+
+    let (window, stroke_width) = frame_window(options, &marks.clouds, &b);
+    let longer = |r: &Rect| r.width().max(r.height());
+    for mark in &mut marks.marked {
+        let share = longer(&mark.cloud) / longer(&window);
+        mark.share = if share.is_finite() { share } else { 0.0 };
+    }
+    let view_box = if window == b.view_box {
+        b.doc_view_box
+    } else {
+        doc_view_box(&window, b.origin)
+    };
+
+    Overlaid {
+        b,
+        a,
+        marks,
+        window,
+        stroke_width,
+        view_box,
+    }
+}
+
+/// The change layer's style: `color` for every mark, a dash for what was
+/// removed or is unknown.
+fn change_style(color: &str, stroke_width: f64) -> String {
+    let dash = format!(
+        "{} {}",
+        clean(stroke_width * DASH),
+        clean(stroke_width * GAP)
+    );
+    format!(
+        "<style>#changes *{{stroke:{color};fill:none}}#changes text,#changes tspan{{fill:{color};stroke:none}}#changes .removed *,#changes .unknown{{stroke-dasharray:{dash}}}</style>"
+    )
 }
 
 /// The two states an overlay compares: each rendered, the top-level parts of

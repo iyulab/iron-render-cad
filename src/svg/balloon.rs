@@ -239,9 +239,65 @@ pub fn balloons_to_svg(
     options: BalloonOptions,
 ) -> BalloonResult {
     let scene = Scene::new(db, options.svg);
-    let parts = top_level(&scene);
     let stroke_width = options.svg.stroke_width.unwrap_or(scene.auto_stroke_width);
-    let radius = match options.size {
+    let (placed, not_placed) = place_balloons(db, &scene, balloons, options.svg, options.size, &[]);
+
+    // The window: the original's view box, grown to take in every circle and
+    // every leader end -- a point given outside the drawing is where its
+    // leader must reach, not only where its circle sits.
+    let window = grown_by_balloons(scene.view_box, &placed, stroke_width);
+    let view_box = if window == scene.view_box {
+        scene.doc_view_box
+    } else {
+        doc_view_box(&window, scene.origin)
+    };
+
+    let original = scene.layer(view_box, stroke_width, |i| scene.in_document(i));
+    let defs = scene.defs_block(stroke_width);
+    let mut used = colors_used(&defs);
+    for (c, uses) in colors_used(&original) {
+        *used.entry(c).or_insert(0) += uses;
+    }
+    let (chosen, color_conflicts) = choose_proposal(options.color, &used);
+    let [r, g, b] = chosen;
+    let color = format!("#{r:02x}{g:02x}{b:02x}");
+
+    let layer = balloon_markup(balloons, &placed, scene.origin);
+    let style = balloon_style(&color, options.svg.paper.hex(), stroke_width);
+    let [x, y, width, height] = view_box;
+    let root_stroke = root_stroke(options.svg.paper);
+    let page = page(options.svg.paper, view_box);
+    let origin = origin_attribute(scene.origin);
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{x} {y} {width} {height}\" data-origin=\"{origin}\" stroke=\"{root_stroke}\" stroke-width=\"{stroke_width}\">\n  {style}\n  {page}{defs}<g id=\"original\">\n  {original}\n</g>\n  <g id=\"balloons\">{layer}\n</g>\n</svg>"
+    );
+
+    BalloonResult {
+        svg: super::with_screen_stroke(svg, options.svg.screen_stroke),
+        placed,
+        not_placed,
+        view_box: window,
+        origin: scene.origin,
+        stroke_width,
+        color,
+        color_conflicts,
+    }
+}
+
+/// Places `balloons` against `scene` -- the render of the state they point
+/// at, `db` -- in input order: each one at the first free spot, or reported.
+/// `extra_obstacles` are boxes a circle must also clear, beyond the texts of
+/// `scene` (the texts of another state drawn in the same picture).
+pub(super) fn place_balloons(
+    db: &CadDatabase,
+    scene: &Scene,
+    balloons: &[Balloon],
+    svg: ToSvgOptions,
+    size: BalloonSize,
+    extra_obstacles: &[Rect],
+) -> (Vec<PlacedBalloon>, Vec<NotPlaced>) {
+    let parts = top_level(scene);
+    let radius = match size {
         BalloonSize::Units(d) if d.is_finite() && d > 0.0 => d / 2.0,
         _ => {
             let v = &scene.view_box;
@@ -261,6 +317,7 @@ pub fn balloons_to_svg(
         .iter()
         .filter_map(|t| t.estimate.map(Rect::from))
         .collect();
+    obstacles.extend_from_slice(extra_obstacles);
 
     let mut placed: Vec<PlacedBalloon> = Vec::new();
     let mut not_placed: Vec<NotPlaced> = Vec::new();
@@ -276,7 +333,7 @@ pub fn balloons_to_svg(
                     Err(NotPlacedReason::NoPoint)
                 }
             }
-            BalloonTarget::Entity(id) => entity_targets(db, &scene, &parts, id, options.svg),
+            BalloonTarget::Entity(id) => entity_targets(db, scene, &parts, id, svg),
         };
         let targets = match targets {
             Ok(t) => t,
@@ -309,11 +366,12 @@ pub fn balloons_to_svg(
             });
         }
     }
+    (placed, not_placed)
+}
 
-    // The window: the original's view box, grown to take in every circle and
-    // every leader end -- a point given outside the drawing is where its
-    // leader must reach, not only where its circle sits.
-    let window = placed
+/// `window` grown to take in every placed circle and every leader end.
+pub(super) fn grown_by_balloons(window: Rect, placed: &[PlacedBalloon], stroke_width: f64) -> Rect {
+    placed
         .iter()
         .flat_map(|p| {
             [
@@ -332,34 +390,23 @@ pub fn balloons_to_svg(
                 ),
             ]
         })
-        .fold(scene.view_box, union);
-    let view_box = if window == scene.view_box {
-        scene.doc_view_box
-    } else {
-        doc_view_box(&window, scene.origin)
-    };
+        .fold(window, union)
+}
 
-    let original = scene.layer(view_box, stroke_width, |i| scene.in_document(i));
-    let defs = scene.defs_block(stroke_width);
-    let mut used = colors_used(&defs);
-    for (c, uses) in colors_used(&original) {
-        *used.entry(c).or_insert(0) += uses;
-    }
-    let (chosen, color_conflicts) = choose_proposal(options.color, &used);
-    let [r, g, b] = chosen;
-    let color = format!("#{r:02x}{g:02x}{b:02x}");
-
+/// The balloon layer's markup, its coordinates written relative to `origin`.
+pub(super) fn balloon_markup(
+    balloons: &[Balloon],
+    placed: &[PlacedBalloon],
+    origin: Point2D,
+) -> String {
     let mut layer = String::new();
     for (balloon, p) in placed.iter().map(|p| (&balloons[p.index], p)) {
         let class = match balloon.state {
             BalloonState::Active => "balloon",
             BalloonState::Dropped => "balloon dropped",
         };
-        let (cx, cy) = (p.center.x - scene.origin.x, scene.origin.y - p.center.y);
-        let (ex, ey) = (
-            p.leader_end.x - scene.origin.x,
-            scene.origin.y - p.leader_end.y,
-        );
+        let (cx, cy) = (p.center.x - origin.x, origin.y - p.center.y);
+        let (ex, ey) = (p.leader_end.x - origin.x, origin.y - p.leader_end.y);
         // The leader starts on the circle's edge, on the line to the target.
         let (dx, dy) = (ex - cx, ey - cy);
         let length = dx.hypot(dy);
@@ -388,34 +435,20 @@ pub fn balloons_to_svg(
             clean(em),
         );
     }
+    layer
+}
 
+/// The balloon layer's style: `color` for the marks, `paper` under the
+/// circles, a dash for a dropped balloon.
+pub(super) fn balloon_style(color: &str, paper: &str, stroke_width: f64) -> String {
     let dash = format!(
         "{} {}",
         clean(stroke_width * DASH),
         clean(stroke_width * GAP)
     );
-    let paper = options.svg.paper.hex();
-    let style = format!(
+    format!(
         "<style>#balloons *{{stroke:{color};fill:none}}#balloons circle{{fill:{paper}}}#balloons text{{fill:{color};stroke:none}}#balloons .dropped line,#balloons .dropped circle{{stroke-dasharray:{dash}}}</style>"
-    );
-    let [x, y, width, height] = view_box;
-    let root_stroke = root_stroke(options.svg.paper);
-    let page = page(options.svg.paper, view_box);
-    let origin = origin_attribute(scene.origin);
-    let svg = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{x} {y} {width} {height}\" data-origin=\"{origin}\" stroke=\"{root_stroke}\" stroke-width=\"{stroke_width}\">\n  {style}\n  {page}{defs}<g id=\"original\">\n  {original}\n</g>\n  <g id=\"balloons\">{layer}\n</g>\n</svg>"
-    );
-
-    BalloonResult {
-        svg: super::with_screen_stroke(svg, options.svg.screen_stroke),
-        placed,
-        not_placed,
-        view_box: window,
-        origin: scene.origin,
-        stroke_width,
-        color,
-        color_conflicts,
-    }
+    )
 }
 
 /// Where the leaders of a balloon on `id` end: the centre of the box the

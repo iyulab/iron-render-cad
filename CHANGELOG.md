@@ -7,6 +7,16 @@ bumps the minor version.
 
 ## [Unreleased]
 
+### Added
+
+- `notice_to_svg`: the change layer of `overlay_to_svg` and the balloon layer of `balloons_to_svg`
+  on one picture. Three layers over the first state -- the original, the changes, and numbered
+  balloons -- where the balloons point at entities of the second state and sit by the place the change
+  layer draws them. The balloon colour is chosen apart from the change colour when neither is given.
+  Every change is marked or reported and every balloon placed or reported, as for the two functions
+  alone; `NoticeOptions` and `NoticeResult` carry both. The layers are those the two functions write
+  (`balloons_to_svg` and `overlay_to_svg` output is unchanged).
+
 ### Changed
 
 - **Output change:** a block reference with a grid (a multiple insert, `InsertEntity::array`) draws its

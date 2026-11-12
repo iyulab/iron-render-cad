@@ -67,6 +67,7 @@ fn insert(id: u64, block: &str, x: f64) -> Entity {
             z: 1.0,
         },
         array: None,
+        clip: None,
     })
 }
 

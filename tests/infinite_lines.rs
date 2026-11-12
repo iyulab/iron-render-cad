@@ -173,6 +173,7 @@ fn an_xline_inside_a_placed_block_is_cut_in_the_documents_frame() {
             z: 1.0,
         },
         array: None,
+        clip: None,
     }));
     let result = to_svg(&db(entities, blocks), all());
 

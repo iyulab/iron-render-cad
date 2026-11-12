@@ -103,6 +103,7 @@ fn a_non_finite_coordinate_never_reaches_an_svg_attribute() {
                     z: 1.0,
                 },
                 array: None,
+                clip: None,
             }),
         ],
         tables: Tables {

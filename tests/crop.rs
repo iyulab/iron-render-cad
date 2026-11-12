@@ -101,6 +101,7 @@ fn with_a_giant() -> CadDatabase {
             z: 1.0,
         },
         array: None,
+        clip: None,
     }));
     db(
         entities,

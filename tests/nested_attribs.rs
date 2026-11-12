@@ -44,6 +44,7 @@ fn insert(id: u64, block: &str, at: (f64, f64), attribs: Vec<AttribEntity>) -> E
             z: 1.0,
         },
         array: None,
+        clip: None,
     })
 }
 

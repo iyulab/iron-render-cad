@@ -109,6 +109,7 @@ fn far_drawing() -> CadDatabase {
                     z: 1.0,
                 },
                 array: None,
+                clip: None,
             }),
             Entity::Dimension(DimensionEntity {
                 common: common(0x12),

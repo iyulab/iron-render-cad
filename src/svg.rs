@@ -3554,6 +3554,7 @@ mod tests {
                         z: 1.0,
                     },
                     array: None,
+                    clip: None,
                 })
             })
             .collect();
@@ -3594,6 +3595,7 @@ mod tests {
                 z: 1.0,
             },
             array: None,
+            clip: None,
         });
         let svg = render_block_ref(
             &owner,
@@ -4133,6 +4135,7 @@ mod tests {
                 attribs: Vec::new(),
                 extrusion: mirrored(),
                 array: None,
+                clip: None,
             })],
             tables: Tables {
                 block_records,
@@ -5113,6 +5116,7 @@ mod tests {
                 attribs: Vec::new(),
                 extrusion: normal,
                 array: None,
+                clip: None,
             };
             let model = insert
                 .world_transform(Point3D::default())

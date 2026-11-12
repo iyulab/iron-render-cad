@@ -102,6 +102,7 @@ fn clipped(id: u64, enabled: bool) -> Entity {
         back_distance: None,
         inverse_insert_matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
         clip_matrix: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+        inverted: None,
     });
     Entity::Insert(i)
 }

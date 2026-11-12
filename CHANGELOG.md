@@ -19,6 +19,10 @@ bumps the minor version.
 
 ### Changed
 
+- A block reference clipped to a boundary (`InsertEntity::clip`, applied) is still drawn whole -- the drawing does
+  not cut a block at a boundary -- and the result now says so: `INSERT_CLIPPED` is among the
+  `unsupported_types`. A clip that is switched off is no clip.
+
 - **Output change:** a block reference with a grid (a multiple insert, `InsertEntity::array`) draws its
   block in every cell, the spacing turned with the reference and not scaled by it; it drew the first
   placement only. The picture and its extent grow to hold the cells. A reference stopped by the nesting

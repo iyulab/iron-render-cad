@@ -2664,6 +2664,11 @@ fn draw_insert(
     color: &str,
     ctx: &mut Ctx,
 ) -> Option<String> {
+    // A clip cuts the block at its boundary; this drawing does not, so the block is drawn whole
+    // and the result says that the clip is not applied.
+    if i.clip.as_ref().is_some_and(|clip| clip.enabled) {
+        ctx.unsupported.insert("INSERT_CLIPPED".to_string());
+    }
     // In a plane parallel to the world's -- the world's own, or a
     // mirror copy's -- the model places the block exactly. A tilted
     // plane has no exact 2D placement: the block is placed in its

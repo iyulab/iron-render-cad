@@ -19,9 +19,17 @@ bumps the minor version.
 
 ### Changed
 
-- A block reference clipped to a boundary (`InsertEntity::clip`, applied) is still drawn whole -- the drawing does
-  not cut a block at a boundary -- and the result now says so: `INSERT_CLIPPED` is among the
-  `unsupported_types`. A clip that is switched off is no clip.
+- **Output change:** a block reference clipped to a boundary (`InsertEntity::clip`) is cut to it where
+  the clip is applied, known not to be inverted (`InsertClip::inverted` is `Some(false)`), and has no
+  front or back clipping plane, on a single placement in a plane parallel to the world's. The block's
+  group carries an SVG clip path -- the boundary in the block's own coordinates, which is the boundary
+  carried by the filter's inverse of the reference's placement (two vertices are a rectangle's opposite
+  corners) -- and what the clip hides is no part of the extent the picture is framed on. PNG output goes
+  through the same SVG. Every other applied clip leaves the block drawn whole and says so in
+  `unsupported_types`: `INSERT_CLIPPED_UNSUPPORTED` for an inverted clip, a clipping plane, a boundary
+  that is not a boundary, a grid of placements or a tilted plane, and `INSERT_CLIPPED` where the reader
+  did not read the inversion (`inverted` is `None`: not known to be applicable). A clip that is switched
+  off is no clip.
 
 - **Output change:** a block reference with a grid (a multiple insert, `InsertEntity::array`) draws its
   block in every cell, the spacing turned with the reference and not scaled by it; it drew the first

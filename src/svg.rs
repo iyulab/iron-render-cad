@@ -1556,6 +1556,22 @@ fn render_block_ref(
     color: &str,
     ctx: &mut Ctx,
 ) -> String {
+    render_block_clipped(owner, block_name, placement, color, None, ctx)
+}
+
+/// [`render_block_ref`] with the boundary the reference is clipped to: `clip`
+/// is the boundary polygon in the block's own coordinates. The block's group
+/// is cut to it with an SVG `clipPath` (written about the same point as the
+/// group's children, so the numbers match theirs), and the part of the block
+/// outside it is no part of the extent the picture is framed on.
+fn render_block_clipped(
+    owner: &Entity,
+    block_name: &Ref<String>,
+    placement: Affine2,
+    color: &str,
+    clip: Option<&[Point2D]>,
+    ctx: &mut Ctx,
+) -> String {
     let Some((block_name, block)) = block_name.resolved().and_then(|name| {
         ctx.tables
             .block_records
@@ -1620,6 +1636,17 @@ fn render_block_ref(
     ctx.scale = cumulative_scale;
     ctx.id_path.push(owner.common().id);
 
+    // What is outside the boundary is hidden, so it is no part of the extent
+    // either: this block's extent is measured apart and cut to the boundary's
+    // when it is put back with what was there before.
+    let clip_world: Option<Vec<Point2D>> =
+        clip.map(|boundary| boundary.iter().map(|p| ctx.transform.apply(*p)).collect());
+    let outer_bounds = clip.map(|_| {
+        let outer = ctx.bounds();
+        ctx.reset_entity_bounds();
+        outer
+    });
+
     // An ATTRIB the block lists among its children is drawn by the loop
     // below as it is met; the same ATTRIB may also hang off its INSERT's
     // attribute list, and must not be drawn twice.
@@ -1656,6 +1683,10 @@ fn render_block_ref(
         }
     }
 
+    if let (Some(world), Some(outer)) = (&clip_world, outer_bounds) {
+        let inner = ctx.bounds();
+        ctx.set_bounds(cut_bounds(outer, inner, world));
+    }
     ctx.id_path.pop();
     ctx.transform = parent_transform;
     ctx.frame = parent_frame;
@@ -1674,11 +1705,78 @@ fn render_block_ref(
     // (world-space consider()), but the emitted matrix is only this block's own
     // local transform -- nesting is expressed by nested <g> elements.
     let [a, b, c, d, e, f] = group_matrix;
+    let clip_attribute = match clip {
+        Some(boundary) => {
+            // The boundary is written in the same frame as the children, so the
+            // group's transform places it with them.
+            let id = ctx.next_def_id("cp");
+            let mut path = String::new();
+            for (n, p) in boundary.iter().enumerate() {
+                let _ = write!(
+                    path,
+                    "{} {} {}",
+                    if n == 0 { "M" } else { " L" },
+                    child_frame.x(p.x),
+                    child_frame.y(p.y)
+                );
+            }
+            path.push_str(" Z");
+            ctx.defs.push(format!(
+                "<clipPath id=\"{id}\"><path d=\"{path}\"/></clipPath>"
+            ));
+            format!(" clip-path=\"url(#{id})\"")
+        }
+        None => String::new(),
+    };
     format!(
-        "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\" stroke-width=\"{}\">\n  {}\n</g>",
+        "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\"{clip_attribute} stroke-width=\"{}\">\n  {}\n</g>",
         stroke_width_placeholder(cumulative_scale),
         body_parts.join("\n  ")
     )
+}
+
+/// A block's measured extent `inner`, cut to the world box of the clip
+/// `boundary` and put back with the extent `outer` that was there before it.
+/// Nothing inside the boundary leaves `outer` as it was; a boundary with a
+/// number that is not usable leaves the block's extent uncut.
+fn cut_bounds(outer: [f64; 4], inner: [f64; 4], boundary: &[Point2D]) -> [f64; 4] {
+    let [inner_min_x, inner_max_x, inner_min_y, inner_max_y] = inner;
+    let union = |cut: [f64; 4]| {
+        [
+            outer[0].min(cut[0]),
+            outer[1].max(cut[1]),
+            outer[2].min(cut[2]),
+            outer[3].max(cut[3]),
+        ]
+    };
+    if boundary
+        .iter()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
+        return union(inner);
+    }
+    let fold = |pick: fn(f64, f64) -> f64, seed: f64, of: fn(&Point2D) -> f64| {
+        boundary.iter().map(of).fold(seed, pick)
+    };
+    let (box_min_x, box_max_x) = (
+        fold(f64::min, f64::INFINITY, |p| p.x),
+        fold(f64::max, f64::NEG_INFINITY, |p| p.x),
+    );
+    let (box_min_y, box_max_y) = (
+        fold(f64::min, f64::INFINITY, |p| p.y),
+        fold(f64::max, f64::NEG_INFINITY, |p| p.y),
+    );
+    let cut = [
+        inner_min_x.max(box_min_x),
+        inner_max_x.min(box_max_x),
+        inner_min_y.max(box_min_y),
+        inner_max_y.min(box_max_y),
+    ];
+    // An empty block extent (infinite) or no overlap is an inverted box.
+    if cut[0] > cut[1] || cut[2] > cut[3] {
+        return outer;
+    }
+    union(cut)
 }
 
 /// Renders one entity, or returns `None` if there is nothing to draw (with the
@@ -2664,11 +2762,6 @@ fn draw_insert(
     color: &str,
     ctx: &mut Ctx,
 ) -> Option<String> {
-    // A clip cuts the block at its boundary; this drawing does not, so the block is drawn whole
-    // and the result says that the clip is not applied.
-    if i.clip.as_ref().is_some_and(|clip| clip.enabled) {
-        ctx.unsupported.insert("INSERT_CLIPPED".to_string());
-    }
     // In a plane parallel to the world's -- the world's own, or a
     // mirror copy's -- the model places the block exactly. A tilted
     // plane has no exact 2D placement: the block is placed in its
@@ -2679,6 +2772,21 @@ fn draw_insert(
         .resolved()
         .and_then(|name| ctx.tables.block_records.get(name))
         .map_or_else(Point3D::default, |block| block.base_point);
+    // A clip cuts the block at its boundary. Where the boundary can be applied the block's group
+    // is cut to it; where it cannot, the block is drawn whole and the result says that the clip
+    // is not applied.
+    let clip = plan_clip(
+        i,
+        i.world_transform_at(base, 0, 0).is_some(),
+        i.cells().count() == 1,
+    );
+    if let ClipPlan::NotApplied(name) = &clip {
+        ctx.unsupported.insert((*name).to_string());
+    }
+    let boundary = match &clip {
+        ClipPlan::Applied(boundary) => Some(boundary.as_slice()),
+        _ => None,
+    };
     // A grid (a multiple insert) places the block once in each of its cells,
     // moved by the cell's offset in the reference's own plane.
     let mut svg = String::new();
@@ -2698,7 +2806,14 @@ fn draw_insert(
         // Once the caps stop a reference, the rest of its cells stop with
         // it: the call that was stopped has said so, under the reference.
         let stopped = ctx.depth > MAX_BLOCK_REF_DEPTH || ctx.block_ref_budget == 0;
-        svg.push_str(&render_block_ref(e, &i.block_name, placement, color, ctx));
+        svg.push_str(&render_block_clipped(
+            e,
+            &i.block_name,
+            placement,
+            color,
+            boundary,
+            ctx,
+        ));
         if stopped {
             break;
         }
@@ -2708,6 +2823,69 @@ fn draw_insert(
         return None;
     }
     Some(svg)
+}
+
+/// What a block reference's clip comes to in this drawing.
+enum ClipPlan {
+    /// No clip, or one that is switched off: the block is no more than its entities.
+    Absent,
+    /// The block is cut to this boundary, in the block's own coordinates.
+    Applied(Vec<Point2D>),
+    /// The block is drawn whole, and this name in the result says so.
+    NotApplied(&'static str),
+}
+
+/// The clip of a block reference is a clip the file states and a reader read: its boundary
+/// carried into the block's own coordinates by the filter's inverse of the reference's
+/// placement (what AutoCAD stores; two vertices are a rectangle's opposite corners and are
+/// made four before they are carried). It is applied only where that is the whole story:
+/// a clip known not to be inverted, with no front or back plane, on one placement in a plane
+/// parallel to the world's. An inverted clip, a clipping plane, a grid of placements or a
+/// tilted plane is named unsupported; a clip whose inversion the reader did not read is not
+/// known to be applicable, and the block is drawn whole under the older name.
+fn plan_clip(
+    i: &uncad_model::model::InsertEntity,
+    flat_plane: bool,
+    one_placement: bool,
+) -> ClipPlan {
+    const WHOLE: &str = "INSERT_CLIPPED";
+    const UNSUPPORTED: &str = "INSERT_CLIPPED_UNSUPPORTED";
+    let Some(clip) = i.clip.as_ref().filter(|clip| clip.enabled) else {
+        return ClipPlan::Absent;
+    };
+    match clip.inverted {
+        None => return ClipPlan::NotApplied(WHOLE),
+        Some(true) => return ClipPlan::NotApplied(UNSUPPORTED),
+        Some(false) => {}
+    }
+    if clip.front_distance.is_some()
+        || clip.back_distance.is_some()
+        || !flat_plane
+        || !one_placement
+    {
+        return ClipPlan::NotApplied(UNSUPPORTED);
+    }
+    let corners: Vec<(f64, f64)> = match clip.boundary.as_slice() {
+        [a, b] => vec![(a.x, a.y), (b.x, a.y), (b.x, b.y), (a.x, b.y)],
+        points if points.len() >= 3 => points.iter().map(|p| (p.x, p.y)).collect(),
+        _ => return ClipPlan::NotApplied(UNSUPPORTED),
+    };
+    // Three rows of four, row by row, translation last; the boundary lies in its own plane (z = 0).
+    let m = &clip.inverse_insert_matrix;
+    let boundary: Vec<Point2D> = corners
+        .into_iter()
+        .map(|(x, y)| Point2D {
+            x: m[0] * x + m[1] * y + m[3],
+            y: m[4] * x + m[5] * y + m[7],
+        })
+        .collect();
+    if boundary
+        .iter()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
+        return ClipPlan::NotApplied(UNSUPPORTED);
+    }
+    ClipPlan::Applied(boundary)
 }
 
 /// A table's block is placed as though based at the origin: the
